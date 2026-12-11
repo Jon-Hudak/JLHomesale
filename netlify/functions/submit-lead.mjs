@@ -5,7 +5,9 @@ const IPQS_TIMEOUT_MS = 2_000; // 2-second timeout
 const SHEET_TIMEOUT_MS = 5_000;
 
 function isSameOriginRequest(req) {
-  const host = req.headers.get("host");
+  const rawHost =
+    req.headers.get("x-forwarded-host") || req.headers.get("host") || "";
+  const host = rawHost.split(",")[0].trim();
   if (!host) return false;
 
   const sourceHeader = req.headers.get("origin") || req.headers.get("referer");
@@ -28,6 +30,7 @@ function sanitizeText(value, maxLen = 250) {
     .slice(0, maxLen);
 }
 
+// Prefixes leading formula characters (=, +, -, @, tab, CR) so Sheets stores literal text
 function sanitizeForSheet(value, maxLen = 250) {
   const clean = sanitizeText(value, maxLen);
   if (/^[=+\-@\t\r]/.test(clean)) {
@@ -132,7 +135,7 @@ export default async (req, context) => {
     });
   }
 
-  // Strip any client-supplied score or debug fields so they cannot be spoofed or leaked to Zapier
+  // Strip any client-supplied score or debug fields so they cannot be spoofed or forwarded
   const {
     fraud_score: _ignoredFraud,
     phone_score: _ignoredPhone,
@@ -230,7 +233,7 @@ export default async (req, context) => {
     })
   );
 
-  // Blocked path (>= 90): log to Google Sheet, skip Zapier, return normal response
+  // Blocked path (>= 90): log to Google Sheet (if configured), skip Zapier, return normal response
   if (isBlocked) {
     const sheetUrl = process.env.BLOCKED_SHEET_WEBHOOK_URL;
     if (sheetUrl) {
