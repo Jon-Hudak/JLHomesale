@@ -1,26 +1,37 @@
 import { isIP } from "node:net";
 
 const MAX_BODY_BYTES = 16_384; // 16 KB
-const IPQS_TIMEOUT_MS = 2_000; // 2-second timeout
-const SHEET_TIMEOUT_MS = 5_000;
+const IPQS_TIMEOUT_MS = 5_000; // 5-second timeout for parallel IPQS lookups
+const WEBHOOK_TIMEOUT_MS = 4_000; // 4-second timeout for Sheet / Zapier webhooks (keeps total < 10s Netlify limit)
 
 function isSameOriginRequest(req) {
-  const rawHost =
-    req.headers.get("x-forwarded-host") || req.headers.get("host") || "";
-  const host = rawHost.split(",")[0].trim();
-  if (!host) return false;
-
   const sourceHeader = req.headers.get("origin") || req.headers.get("referer");
   if (!sourceHeader) {
     const fetchSite = req.headers.get("sec-fetch-site");
     return fetchSite === "same-origin" || fetchSite === "same-site";
   }
 
+  let sourceHost;
   try {
-    return new URL(sourceHeader).host === host;
+    sourceHost = new URL(sourceHeader).host;
   } catch {
     return false;
   }
+
+  const candidateHosts = new Set();
+  for (const headerName of ["x-forwarded-host", "host"]) {
+    const val = req.headers.get(headerName);
+    if (val) {
+      candidateHosts.add(val.split(",")[0].trim());
+    }
+  }
+  try {
+    candidateHosts.add(new URL(req.url).host);
+  } catch {
+    // Ignore malformed req.url
+  }
+
+  return candidateHosts.has(sourceHost);
 }
 
 function sanitizeText(value, maxLen = 250) {
@@ -30,13 +41,33 @@ function sanitizeText(value, maxLen = 250) {
     .slice(0, maxLen);
 }
 
-// Prefixes leading formula characters (=, +, -, @, tab, CR) so Sheets stores literal text
 function sanitizeForSheet(value, maxLen = 250) {
   const clean = sanitizeText(value, maxLen);
   if (/^[=+\-@\t\r]/.test(clean)) {
     return `'${clean}`;
   }
   return clean;
+}
+
+function buildBlockReason({ forceHighScore, phoneScore, emailScore, ipScore }) {
+  const triggers = [];
+  if (typeof phoneScore === "number" && phoneScore >= 90) {
+    triggers.push(`Phone (${phoneScore})`);
+  }
+  if (typeof emailScore === "number" && emailScore >= 90) {
+    triggers.push(`Email (${emailScore})`);
+  }
+  if (typeof ipScore === "number" && ipScore >= 90) {
+    triggers.push(`IP (${ipScore})`);
+  }
+
+  if (forceHighScore) {
+    return triggers.length > 0
+      ? `Debug Override (95) + ${triggers.join(", ")}`
+      : "Debug Force High Score (95)";
+  }
+
+  return triggers.length > 0 ? triggers.join(", ") : "High Fraud Score (>= 90)";
 }
 
 async function fetchIpqsScore(label, url) {
@@ -48,32 +79,52 @@ async function fetchIpqsScore(label, url) {
       signal: AbortSignal.timeout(IPQS_TIMEOUT_MS),
     });
 
+    const elapsed = Date.now() - start;
+    const rawText = await res.text();
+
     if (!res.ok) {
-      console.warn(`[IPQS:${label}] HTTP ${res.status} (${Date.now() - start}ms)`);
+      console.warn(
+        `[IPQS:${label}] HTTP ${res.status} (${elapsed}ms): ${rawText.slice(0, 200)}`
+      );
       return null;
     }
 
-    const data = await res.json();
+    let data;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      console.warn(
+        `[IPQS:${label}] Non-JSON response (${elapsed}ms): ${rawText.slice(0, 200)}`
+      );
+      return null;
+    }
+
     if (
       data &&
       data.success === true &&
       typeof data.fraud_score === "number" &&
       Number.isFinite(data.fraud_score)
     ) {
+      console.log(
+        `[IPQS:${label}] Success (${elapsed}ms) -> fraud_score=${data.fraud_score}`
+      );
       return data.fraud_score;
     }
 
-    console.warn(`[IPQS:${label}] Unsuccessful lookup (${Date.now() - start}ms)`);
+    console.warn(
+      `[IPQS:${label}] Unsuccessful lookup (${elapsed}ms): success=${data?.success}, message=${data?.message || "none"}`
+    );
     return null;
   } catch (err) {
     console.warn(
-      `[IPQS:${label}] Timeout/error (${Date.now() - start}ms): ${err?.name || "Error"}`
+      `[IPQS:${label}] Timeout/error (${Date.now() - start}ms): ${err?.name || "Error"} - ${err?.message || err}`
     );
     return null;
   }
 }
 
 export default async (req, context) => {
+  const requestId = Math.random().toString(36).slice(2, 8);
   const jsonHeaders = {
     "Content-Type": "application/json",
     "Cache-Control": "no-store",
@@ -87,6 +138,9 @@ export default async (req, context) => {
   }
 
   if (!isSameOriginRequest(req)) {
+    console.warn(
+      `[submit-lead:${requestId}] Rejected: Same-origin check failed (origin=${req.headers.get("origin")}, host=${req.headers.get("host")})`
+    );
     return new Response(JSON.stringify({ ok: false, error: "Forbidden" }), {
       status: 403,
       headers: jsonHeaders,
@@ -135,51 +189,34 @@ export default async (req, context) => {
     });
   }
 
-  // Strip any client-supplied score or debug fields so they cannot be spoofed or forwarded
-  const {
-    fraud_score: _ignoredFraud,
-    phone_score: _ignoredPhone,
-    email_score: _ignoredEmail,
-    ip_score: _ignoredIp,
-    qualified: _ignoredQualified,
-    _debugForceHighScore,
-    ...formData
-  } = rawPayload;
-
-  // Only honor debug high-score override when explicitly enabled via Netlify env var
   const debugOverrideEnabled = process.env.ALLOW_DEBUG_FRAUD_OVERRIDE === "true";
-  const forceHighScore = debugOverrideEnabled && _debugForceHighScore === true;
+  const forceHighScore =
+    debugOverrideEnabled && rawPayload._debugForceHighScore === true;
 
-  // Use Netlify's edge-verified IP rather than spoofable forwarded headers
   const candidateIp = sanitizeText(
     context.ip || req.headers.get("x-nf-client-connection-ip") || "",
     45
   );
   const visitorIp = isIP(candidateIp) !== 0 ? candidateIp : "";
 
-  const rawPhone =
-    formData.phone || formData.phone_number || formData.phoneNumber || "";
-  const rawEmail =
-    formData.email || formData.email_address || formData.emailAddress || "";
-  const rawName =
-    formData.name ||
-    formData.full_name ||
-    formData.fullName ||
-    [formData.first_name || formData.firstName, formData.last_name || formData.lastName]
-      .filter(Boolean)
-      .join(" ") ||
-    "";
+  const firstName = sanitizeText(rawPayload.firstName, 100);
+  const lastName = sanitizeText(rawPayload.lastName, 100);
+  const fullName =
+    sanitizeText(rawPayload.fullName, 200) ||
+    [firstName, lastName].filter(Boolean).join(" ");
 
-  const cleanPhone = String(rawPhone).replace(/\D/g, "").slice(0, 15);
-  const cleanEmail = sanitizeText(rawEmail, 254).toLowerCase();
+  const cleanPhone = String(rawPayload.phoneNumber ?? "")
+    .replace(/\D/g, "")
+    .slice(0, 15);
+  const cleanEmail = sanitizeText(rawPayload.emailAddress, 254).toLowerCase();
   const hasValidEmailShape = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail);
 
   const apiKey = process.env.IPQS_KEY;
   if (!apiKey) {
-    console.warn("[IPQS] Missing IPQS_KEY env var; failing open.");
+    console.warn(`[submit-lead:${requestId}] Missing IPQS_KEY env var; failing open.`);
   }
 
-  // Run all 3 IPQS checks in parallel with a 2-second timeout
+  // Run all 3 IPQS checks in parallel with a 5-second timeout
   const [phoneScore, emailScore, ipScore] = apiKey
     ? await Promise.all([
         cleanPhone.length >= 10
@@ -215,72 +252,141 @@ export default async (req, context) => {
     (s) => typeof s === "number" && Number.isFinite(s)
   );
 
-  // Highest of the 3 scores, blank string if all timed out / errored, or 95 when debug-forced
-  const computedFraudScore = validScores.length > 0 ? Math.max(...validScores) : "";
-  const fraudScore = forceHighScore ? 95 : computedFraudScore;
-  const isBlocked = typeof fraudScore === "number" && fraudScore >= 90;
+  // Qualify lead if either phone OR email scores under 90
+  const phonePassed = typeof phoneScore === "number" && phoneScore < 90;
+  const emailPassed = typeof emailScore === "number" && emailScore < 90;
+  const hasHighContactScore =
+    (typeof phoneScore === "number" && phoneScore >= 90) ||
+    (typeof emailScore === "number" && emailScore >= 90);
+  const hasHighIpOnly =
+    phoneScore === null &&
+    emailScore === null &&
+    typeof ipScore === "number" &&
+    ipScore >= 90;
 
-  // Non-PII diagnostic log visible in Netlify -> Logs -> Functions
+  const isBlocked =
+    forceHighScore ||
+    (!(phonePassed || emailPassed) && (hasHighContactScore || hasHighIpOnly));
+
+  // If the lead qualifies, discard any score >= 90 so fraudScore reflects the accepted check(s)
+  const effectiveScores = isBlocked
+    ? validScores
+    : validScores.filter((s) => s < 90);
+
+  const computedFraudScore =
+    effectiveScores.length > 0 ? Math.max(...effectiveScores) : "";
+  const fraudScore = forceHighScore ? 95 : computedFraudScore;
+
+  const blockReason = isBlocked
+    ? buildBlockReason({ forceHighScore, phoneScore, emailScore, ipScore })
+    : "";
+
   console.log(
-    JSON.stringify({
-      event: "lead_scored",
-      decision: isBlocked ? "BLOCKED" : "QUALIFIED",
-      debug_forced: forceHighScore,
-      fraud_score: fraudScore === "" ? "BLANK_FAIL_OPEN" : fraudScore,
-      phone_score: phoneScore,
-      email_score: emailScore,
-      ip_score: ipScore,
-    })
+    `[submit-lead:${requestId}] Decision=${isBlocked ? "BLOCKED" : "QUALIFIED"} | fraudScore=${fraudScore === "" ? "BLANK_FAIL_OPEN" : fraudScore} | phone=${phoneScore} (pass=${phonePassed}) | email=${emailScore} (pass=${emailPassed}) | ip=${ipScore}${blockReason ? ` | reason=${blockReason}` : ""}`
   );
 
-  // Blocked path (>= 90): log to Google Sheet (if configured), skip Zapier, return normal response
+  // Blocked path: log all 10 columns to Google Sheet and skip Zapier
   if (isBlocked) {
     const sheetUrl = process.env.BLOCKED_SHEET_WEBHOOK_URL;
-    if (sheetUrl) {
-      await fetch(sheetUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(SHEET_TIMEOUT_MS),
-        body: JSON.stringify({
-          secret: process.env.SHEET_WEBHOOK_SECRET || "",
-          timestamp: new Date().toISOString(),
-          name: sanitizeForSheet(rawName, 150),
-          phone: sanitizeForSheet(rawPhone, 40),
-          email: sanitizeForSheet(rawEmail, 254),
-          ip: sanitizeForSheet(visitorIp, 45),
-          phone_score: phoneScore ?? "",
-          email_score: emailScore ?? "",
-          ip_score: ipScore ?? "",
-        }),
-      }).catch((err) => {
-        console.error("[SheetLog] Failed to log blocked lead:", err?.message || err);
-      });
+    if (!sheetUrl) {
+      console.warn(
+        `[submit-lead:${requestId}] BLOCKED_SHEET_WEBHOOK_URL is not set; skipping Sheet log.`
+      );
+    } else {
+      const sheetPayload = {
+        secret: process.env.SHEET_WEBHOOK_SECRET || "",
+        timestamp: new Date().toISOString(),
+        name: sanitizeForSheet(fullName, 150),
+        phone: sanitizeForSheet(rawPayload.formattedPhone || cleanPhone, 40),
+        email: sanitizeForSheet(cleanEmail, 254),
+        ip: sanitizeForSheet(visitorIp, 45),
+        phone_score: phoneScore ?? "",
+        email_score: emailScore ?? "",
+        ip_score: ipScore ?? "",
+        max_fraud_score: fraudScore,
+        reason: sanitizeForSheet(blockReason, 200),
+      };
+
+      try {
+        const sheetRes = await fetch(sheetUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+          body: JSON.stringify(sheetPayload),
+        });
+        const sheetText = await sheetRes.text();
+        console.log(
+          `[submit-lead:${requestId}] Google Sheet response HTTP ${sheetRes.status}: ${sheetText.slice(0, 200)}`
+        );
+      } catch (err) {
+        console.error(
+          `[submit-lead:${requestId}] Google Sheet fetch error:`,
+          err?.message || err
+        );
+      }
     }
 
-    return new Response(JSON.stringify({ ok: true, qualified: false }), {
-      status: 200,
-      headers: jsonHeaders,
-    });
+    return new Response(
+      JSON.stringify({ ok: true, qualified: false, fraud_score: fraudScore }),
+      {
+        status: 200,
+        headers: jsonHeaders,
+      }
+    );
   }
 
-  // Qualified (< 90) or fail-open timeout (blank): forward to existing Zapier webhook
+  // Qualified or fail-open: forward exact Step-2 payload + fraud_score to Zapier
   const zapierUrl = process.env.ZAPIER_WEBHOOK_URL;
   if (!zapierUrl) {
+    console.error(`[submit-lead:${requestId}] Missing ZAPIER_WEBHOOK_URL env var!`);
     return new Response(JSON.stringify({ ok: false, error: "Server Misconfigured" }), {
       status: 500,
       headers: jsonHeaders,
     });
   }
 
+  const zapierPayload = {
+    propertyAddress: sanitizeText(rawPayload.propertyAddress, 300),
+    propertyStreet: sanitizeText(rawPayload.propertyStreet, 200),
+    propertyCity: sanitizeText(rawPayload.propertyCity, 100),
+    propertyState: sanitizeText(rawPayload.propertyState, 50),
+    propertyZip: sanitizeText(rawPayload.propertyZip, 20),
+    firstName,
+    lastName,
+    fullName,
+    phoneNumber: cleanPhone,
+    formattedPhone: sanitizeText(rawPayload.formattedPhone, 30),
+    emailAddress: cleanEmail,
+    consent: Boolean(rawPayload.consent),
+    utm_source: sanitizeText(rawPayload.utm_source, 150),
+    utm_medium: sanitizeText(rawPayload.utm_medium, 150),
+    utm_campaign: sanitizeText(rawPayload.utm_campaign, 150),
+    utm_term: sanitizeText(rawPayload.utm_term, 150),
+    utm_content: sanitizeText(rawPayload.utm_content, 150),
+    gclid: sanitizeText(rawPayload.gclid, 200),
+    gbraid: sanitizeText(rawPayload.gbraid, 200),
+    wbraid: sanitizeText(rawPayload.wbraid, 200),
+    submittedAt: sanitizeText(rawPayload.submittedAt, 50) || new Date().toISOString(),
+    sourceUrl: sanitizeText(rawPayload.sourceUrl, 500),
+    fraud_score: fraudScore,
+  };
+
+  console.log(
+    `[submit-lead:${requestId}] Outgoing Zapier payload: ${JSON.stringify(zapierPayload)}`
+  );
+
   try {
     const zapRes = await fetch(zapierUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ...formData,
-        fraud_score: fraudScore,
-      }),
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+      body: JSON.stringify(zapierPayload),
     });
+
+    const zapBody = await zapRes.text();
+    console.log(
+      `[submit-lead:${requestId}] Zapier response HTTP ${zapRes.status}: ${zapBody.slice(0, 200)}`
+    );
 
     if (!zapRes.ok) {
       return new Response(JSON.stringify({ ok: false, error: "Upstream Webhook Error" }), {
@@ -288,15 +394,22 @@ export default async (req, context) => {
         headers: jsonHeaders,
       });
     }
-  } catch {
+  } catch (err) {
+    console.error(
+      `[submit-lead:${requestId}] Zapier network/timeout error:`,
+      err?.message || err
+    );
     return new Response(JSON.stringify({ ok: false, error: "Upstream Network Error" }), {
       status: 502,
       headers: jsonHeaders,
     });
   }
 
-  return new Response(JSON.stringify({ ok: true, qualified: true }), {
-    status: 200,
-    headers: jsonHeaders,
-  });
+  return new Response(
+    JSON.stringify({ ok: true, qualified: true, fraud_score: fraudScore }),
+    {
+      status: 200,
+      headers: jsonHeaders,
+    }
+  );
 };

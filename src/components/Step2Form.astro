@@ -1,5 +1,10 @@
 ---
 import Button from "@/components/Button.astro";
+
+// Enabled automatically in local dev or when ALLOW_DEBUG_FRAUD_OVERRIDE=true in Netlify
+const isDebugMode =
+  import.meta.env.DEV ||
+  process.env.ALLOW_DEBUG_FRAUD_OVERRIDE === "true";
 ---
 
 <div
@@ -28,6 +33,7 @@ import Button from "@/components/Button.astro";
         id="company_website"
         tabindex="-1"
         autocomplete="off"
+        aria-hidden="true"
       />
     </div>
 
@@ -182,6 +188,25 @@ import Button from "@/components/Button.astro";
       </p>
     </div>
 
+    <!-- Developer Debug Panel (Rendered only when isDebugMode is true in frontmatter) -->
+    {isDebugMode && (
+      <div
+        id="debugPanel"
+        class="p-3 rounded-lg border border-amber-400 bg-amber-50 text-amber-950 text-xs"
+      >
+        <label class="flex items-center gap-2 font-medium cursor-pointer">
+          <input
+            type="checkbox"
+            id="debugForceHighScore"
+            class="w-4 h-4 accent-amber-600"
+          />
+          <span>
+            <strong>Debug Mode:</strong> Force high fraud score (95) to test block &amp; Google Sheet logging
+          </span>
+        </label>
+      </div>
+    )}
+
     <!-- Submit CTA -->
     <div class="pt-4">
       <Button
@@ -209,23 +234,61 @@ import Button from "@/components/Button.astro";
 </style>
 
 <script>
+  declare global {
+    interface Window {
+      dataLayer?: Record<string, unknown>[];
+      gtag?: (...args: unknown[]) => void;
+    }
+  }
+
+  function safeSessionGet(key: string): string {
+    try {
+      return sessionStorage.getItem(key) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function safeSessionSet(key: string, val: string): void {
+    try {
+      sessionStorage.setItem(key, val);
+    } catch {}
+  }
+
+  function safeSessionRemove(key: string): void {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {}
+  }
+
+  function safeLocalGet(key: string): string {
+    try {
+      return localStorage.getItem(key) || "";
+    } catch {
+      return "";
+    }
+  }
+
   function initStepTwoForm() {
-    const form = document.getElementById("cashOfferForm") as HTMLFormElement;
-    if (!form) return;
+    const form = document.getElementById("cashOfferForm") as HTMLFormElement | null;
+    if (!form) {
+      console.warn("[CashOfferForm] #cashOfferForm not found in DOM");
+      return;
+    }
+    if (form.dataset.initialized === "true") return;
+    form.dataset.initialized = "true";
 
-    const pageLoadTime = Date.now();
+    const LEAD_ENDPOINT = "/.netlify/functions/submit-lead";
 
- 
-    // 2. Pull Step 1 Address
+    // 1. Pull Step 1 Address
     const addressInput = document.getElementById(
       "propertyAddress",
     ) as HTMLInputElement;
-    const storedAddress = sessionStorage.getItem("lead_property_address");
+    const storedAddress = safeSessionGet("lead_property_address");
     if (storedAddress && addressInput) {
       addressInput.value = storedAddress;
     }
 
-    // Fallback Regex Parser for addresses typed manually without picking an OSM option
     function parseAddressString(fullAddress: string) {
       const regex = /^(.*?),\s*([^,]+),\s*([A-Za-z]{2})\s*(\d{5}(?:-\d{4})?)?$/;
       const match = fullAddress.match(regex);
@@ -240,15 +303,11 @@ import Button from "@/components/Button.astro";
       return { street: fullAddress, city: "", state: "", zip: "" };
     }
 
-    // Helper: Normalize incoming numbers (+1, 1-800, leading 1) to clean 10 digits
     function extractCore10Digits(val: string): string {
       let digits = val.replace(/\D/g, "");
-      // If 11 digits and starts with country code 1, strip it
       if (digits.length === 11 && digits.startsWith("1")) {
         digits = digits.substring(1);
-      }
-      // If > 10 digits and starts with 1, strip leading 1 and take 10
-      else if (digits.length > 10 && digits.startsWith("1")) {
+      } else if (digits.length > 10 && digits.startsWith("1")) {
         digits = digits.substring(1).slice(0, 10);
       } else {
         digits = digits.slice(0, 10);
@@ -264,7 +323,15 @@ import Button from "@/components/Button.astro";
       return formatted;
     }
 
-    // 3. Form elements
+    function getAttributionValue(key: string, elementId = key): string {
+      return (
+        safeLocalGet(key) ||
+        (document.getElementById(elementId) as HTMLInputElement | null)?.value ||
+        ""
+      );
+    }
+
+    // 2. Form elements
     const firstNameInput = document.getElementById(
       "firstName",
     ) as HTMLInputElement;
@@ -283,11 +350,20 @@ import Button from "@/components/Button.astro";
     const honeypot = document.getElementById(
       "company_website",
     ) as HTMLInputElement;
+    const debugForceCheckbox = document.getElementById(
+      "debugForceHighScore",
+    ) as HTMLInputElement | null;
     const submitBtn = document.getElementById(
       "submitLeadBtn",
-    ) as HTMLButtonElement;
+    ) as HTMLButtonElement | null;
+    const originalBtnHtml = submitBtn?.innerHTML || "Get My Cash Offer";
 
-    // Handle typing and auto-fill formats (+1, (555), raw digits)
+    console.log("[CashOfferForm] Initialized", {
+      endpoint: LEAD_ENDPOINT,
+      debugPanelPresent: Boolean(debugForceCheckbox),
+      hasStep1Address: Boolean(storedAddress),
+    });
+
     const handlePhoneInput = (e: Event) => {
       const target = e.target as HTMLInputElement;
       const digits = extractCore10Digits(target.value);
@@ -297,61 +373,72 @@ import Button from "@/components/Button.astro";
     phoneInput?.addEventListener("input", handlePhoneInput);
     phoneInput?.addEventListener("change", handlePhoneInput);
 
-    // 4. Form Submit
+    // 3. Form Submit
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
+      console.log("[CashOfferForm] Submit event fired");
 
-      // Bot gates
-      if (honeypot && honeypot.value.trim() !== "") return;
-      if ((Date.now() - pageLoadTime) / 1000 < 2) return;
+      if (honeypot && honeypot.value.trim() !== "") {
+        console.warn("[CashOfferForm] Honeypot field has value; aborting:", honeypot.value);
+        return;
+      }
 
       let isValid = true;
+      const failedFields: string[] = [];
 
       const checkField = (
         input: HTMLInputElement,
         errorId: string,
+        fieldName: string,
         customCondition = false,
       ) => {
         if (!input.value.trim() || customCondition) {
           document.getElementById(errorId)?.classList.remove("hidden");
+          failedFields.push(fieldName);
           isValid = false;
         } else {
           document.getElementById(errorId)?.classList.add("hidden");
         }
       };
 
-      checkField(addressInput, "addressError");
-      checkField(firstNameInput, "firstNameError");
-      checkField(lastNameInput, "lastNameError");
+      checkField(addressInput, "addressError", "propertyAddress");
+      checkField(firstNameInput, "firstNameError", "firstName");
+      checkField(lastNameInput, "lastNameError", "lastName");
 
-      // Phone check: Extract core 10 digits regardless of how it was typed/pasted
       const rawDigits = extractCore10Digits(phoneInput.value);
-      checkField(phoneInput, "phoneError", rawDigits.length !== 10);
+      checkField(phoneInput, "phoneError", "phoneNumber", rawDigits.length !== 10);
 
       const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
       checkField(
         emailInput,
         "emailError",
+        "emailAddress",
         !emailRegex.test(emailInput.value.trim()),
       );
 
       if (!consentCheck.checked) {
         document.getElementById("consentError")?.classList.remove("hidden");
+        failedFields.push("consentCheck");
         isValid = false;
       } else {
         document.getElementById("consentError")?.classList.add("hidden");
       }
 
-      if (!isValid) return;
+      if (!isValid) {
+        console.warn("[CashOfferForm] Validation failed on:", failedFields);
+        return;
+      }
 
-      submitBtn.disabled = true;
-      submitBtn.textContent = "Calculating Offer...";
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Calculating Offer...";
+      }
 
       // Resolve Address Breakdown
-      let street = sessionStorage.getItem("lead_property_street") || "";
-      let city = sessionStorage.getItem("lead_property_city") || "";
-      let state = sessionStorage.getItem("lead_property_state") || "";
-      let zip = sessionStorage.getItem("lead_property_zip") || "";
+      let street = safeSessionGet("lead_property_street");
+      let city = safeSessionGet("lead_property_city");
+      let state = safeSessionGet("lead_property_state");
+      let zip = safeSessionGet("lead_property_zip");
 
       if (!street || !city) {
         const parsed = parseAddressString(addressInput.value.trim());
@@ -361,8 +448,7 @@ import Button from "@/components/Button.astro";
         zip = parsed.zip;
       }
 
-      const hookBase = "https://hooks.zapier.com/hooks/catch/";
-      const hookId = "9846372/4d8t1vf/";
+      const forceHighScore = Boolean(debugForceCheckbox?.checked);
 
       const payload = {
         propertyAddress: addressInput.value.trim(),
@@ -373,47 +459,88 @@ import Button from "@/components/Button.astro";
         firstName: firstNameInput.value.trim(),
         lastName: lastNameInput.value.trim(),
         fullName: `${firstNameInput.value.trim()} ${lastNameInput.value.trim()}`,
-        phoneNumber: rawDigits, // Strictly 10 digits (e.g. 5551234567)
+        phoneNumber: rawDigits,
         formattedPhone: formatPhoneNumber(rawDigits),
         emailAddress: emailInput.value.trim(),
         consent: consentCheck.checked,
-        utm_source: localStorage.getItem("utm_source") || "",
-        utm_medium: localStorage.getItem("utm_medium") || "",
-        utm_campaign: localStorage.getItem("utm_campaign") || "",
-        utm_term: localStorage.getItem("utm_term") || "",
-        utm_content: localStorage.getItem("utm_content") || "",
-        gclid: localStorage.getItem("gclid") || "",
-        gbraid: localStorage.getItem("gbraid") || "",
-        wbraid: localStorage.getItem("wbraid") || "",
+        utm_source: getAttributionValue("utm_source"),
+        utm_medium: getAttributionValue("utm_medium"),
+        utm_campaign: getAttributionValue("utm_campaign"),
+        utm_term: getAttributionValue("utm_term"),
+        utm_content: getAttributionValue("utm_content"),
+        gclid: getAttributionValue("gclid", "gclid_field"),
+        gbraid: getAttributionValue("gbraid"),
+        wbraid: getAttributionValue("wbraid"),
         submittedAt: new Date().toISOString(),
         sourceUrl: window.location.href,
+        ...(forceHighScore ? { _debugForceHighScore: true } : {}),
       };
 
+      console.log("[CashOfferForm] Sending POST to", LEAD_ENDPOINT, payload);
+
       try {
-        const res = await fetch(hookBase + hookId, {
+        const res = await fetch(LEAD_ENDPOINT, {
           method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify(payload),
         });
 
-        if (!res.ok) throw new Error("Submission failed");
+        const rawResponse = await res.text();
+        console.log(
+          `[CashOfferForm] Response HTTP ${res.status} (${res.statusText}):`,
+          rawResponse
+        );
 
-        (window as any).dataLayer = (window as any).dataLayer || [];
-        (window as any).dataLayer.push({
-          event: "lead_submitted",
-        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} from ${LEAD_ENDPOINT}: ${rawResponse}`);
+        }
 
-        // Clean up Session Storage
-        sessionStorage.removeItem("lead_property_address");
-        sessionStorage.removeItem("lead_property_street");
-        sessionStorage.removeItem("lead_property_city");
-        sessionStorage.removeItem("lead_property_state");
-        sessionStorage.removeItem("lead_property_zip");
+        let result: { ok?: boolean; qualified?: boolean; fraud_score?: number | string };
+        try {
+          result = JSON.parse(rawResponse);
+        } catch {
+          throw new Error(
+            `Non-JSON response from ${LEAD_ENDPOINT}: ${rawResponse.slice(0, 200)}`
+          );
+        }
+
+        console.log("[CashOfferForm] Parsed server result:", result);
+
+        if (result.qualified === true) {
+          safeSessionSet("jl_conv_ready", String(Date.now()));
+          window.dataLayer = window.dataLayer || [];
+          window.dataLayer.push({
+            event: "qualified_lead_conversion",
+          });
+          console.log("[CashOfferForm] Qualified lead -> pushed qualified_lead_conversion");
+        } else {
+          safeSessionRemove("jl_conv_ready");
+          console.log("[CashOfferForm] Blocked lead -> conversion suppressed, redirecting cleanly");
+        }
+
+        safeSessionRemove("lead_property_address");
+        safeSessionRemove("lead_property_street");
+        safeSessionRemove("lead_property_city");
+        safeSessionRemove("lead_property_state");
+        safeSessionRemove("lead_property_zip");
 
         window.location.href = "/thank-you";
       } catch (err) {
-        console.error(err);
-        submitBtn.disabled = false;
-        submitBtn.textContent = "Get My Cash Offer";
+        if (err instanceof Error) {
+          console.error(
+            `[CashOfferForm] Fetch/Submit Error -> name="${err.name}" message="${err.message}"`,
+            err.stack
+          );
+        } else {
+          console.error("[CashOfferForm] Unknown Error ->", err);
+        }
+
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = originalBtnHtml;
+        }
         alert(
           "There was an issue sending your details. Please call us directly.",
         );

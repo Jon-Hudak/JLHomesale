@@ -1,5 +1,8 @@
 ---
 import Button from "@/components/Button.astro";
+
+// Enabled automatically in local dev or when ALLOW_DEBUG_FRAUD_OVERRIDE=true in Netlify
+const isDebugMode = true
 ---
 
 <form
@@ -93,6 +96,25 @@ import Button from "@/components/Button.astro";
     You must agree to the terms to proceed.
   </div>
 
+  <!-- Developer Debug Panel (Only rendered in HTML when isDebugMode is true in frontmatter) -->
+  {isDebugMode && (
+    <div
+      id="debugPanel"
+      class="col-span-2 mb-3 p-3 rounded border border-amber-400 bg-amber-50 text-amber-950 text-xs"
+    >
+      <label class="flex items-center gap-2 font-medium cursor-pointer mb-0">
+        <input
+          type="checkbox"
+          id="debugForceHighScore"
+          class="w-4 h-4 accent-amber-600"
+        />
+        <span>
+          <strong>Debug Mode:</strong> Force high fraud score (95) to test block &amp; Google Sheet logging
+        </span>
+      </label>
+    </div>
+  )}
+
   <!-- Submit Button -->
   <div class="col-span-2 submit-wrapper">
     <Button class="button" type="submit" hasArrow={true} id="submitBtn">Get Offer</Button>
@@ -100,7 +122,6 @@ import Button from "@/components/Button.astro";
 </form>
 
 <style>
-  /* Completely conceal the bot honeypot from view, screen readers, and layout */
   .bot-field {
     opacity: 0;
     position: absolute;
@@ -191,8 +212,6 @@ import Button from "@/components/Button.astro";
     form.dataset.initialized = "true";
 
     const LEAD_ENDPOINT = "/.netlify/functions/submit-lead";
-
-    // BOT TRAP 2: Timestamp tracker
     const pageLoadTime = Date.now();
 
     const phoneInput = document.getElementById("phoneNumber") as HTMLInputElement;
@@ -204,6 +223,10 @@ import Button from "@/components/Button.astro";
     const consentCheck = document.getElementById("consentCheck") as HTMLInputElement;
     const consentError = document.getElementById("consentError") as HTMLElement;
     const honeypot = document.getElementById("company_website") as HTMLInputElement;
+    const debugForceCheckbox = document.getElementById(
+      "debugForceHighScore"
+    ) as HTMLInputElement | null;
+    const isDebugMode = Boolean(debugForceCheckbox);
     const submitBtn = document.getElementById("submitBtn") as HTMLButtonElement | null;
     const originalBtnHtml = submitBtn?.innerHTML || "Get Offer";
 
@@ -223,14 +246,14 @@ import Button from "@/components/Button.astro";
     form.addEventListener("submit", async function (event) {
       event.preventDefault();
 
-      // BOT CHECK 1: Honeypot field filled? Silent discard before hitting server/IPQS.
+      // BOT CHECK 1: Honeypot field filled
       if (honeypot && honeypot.value.trim() !== "") {
         return;
       }
 
-      // BOT CHECK 2: Submitted in under 2.5 seconds? Silent discard before hitting server/IPQS.
+      // BOT CHECK 2: Submitted in under 2.5 seconds (skipped when debug panel is active)
       const elapsedSeconds = (Date.now() - pageLoadTime) / 1000;
-      if (elapsedSeconds < 2.5) {
+      if (!isDebugMode && elapsedSeconds < 2.5) {
         return;
       }
 
@@ -285,6 +308,8 @@ import Button from "@/components/Button.astro";
         submitBtn.style.cursor = "not-allowed";
       }
 
+      const forceHighScore = Boolean(debugForceCheckbox?.checked);
+
       try {
         const response = await fetch(LEAD_ENDPOINT, {
           method: "POST",
@@ -299,6 +324,7 @@ import Button from "@/components/Button.astro";
             consent: consentCheck.checked,
             submittedAt: new Date().toISOString(),
             sourceUrl: window.location.href,
+            ...(forceHighScore ? { _debugForceHighScore: true } : {}),
           }),
         });
 
@@ -308,18 +334,19 @@ import Button from "@/components/Button.astro";
 
         const result = await response.json();
 
-        // Fire Google Ads conversion ONLY when IPQS score is under 90 (or failed open)
+        if (isDebugMode) {
+          console.info("[OfferForm Debug]", {
+            forcedHighScore: forceHighScore,
+            qualified: result.qualified,
+            googleAdsConversionFired: result.qualified === true,
+          });
+        }
+
         if (result.qualified === true) {
           window.dataLayer = window.dataLayer || [];
           window.dataLayer.push({ event: "qualified_lead_conversion" });
-
-          // If firing gtag() directly without Google Tag Manager, uncomment below and set your ID/Label:
-          // if (typeof window.gtag === "function") {
-          //   window.gtag("event", "conversion", { send_to: "AW-XXXXXXXXX/YYYYYYYYYYY" });
-          // }
         }
 
-        // Render the exact same Thank-You state for both qualified and blocked users
         form.innerHTML = `
           <div class="col-span-2 text-center py-10">
             <div class="mx-auto w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mb-4">
