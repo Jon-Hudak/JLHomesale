@@ -219,42 +219,38 @@ export default async (req, context) => {
   // Run all 3 IPQS checks in parallel with a 5-second timeout
   const [phoneScore, emailScore, ipScore] = apiKey
     ? await Promise.all([
-      cleanPhone.length >= 10
-        ? fetchIpqsScore(
-          "phone",
-          `https://www.ipqualityscore.com/api/json/phone/${encodeURIComponent(
-            apiKey
-          )}/${encodeURIComponent(cleanPhone)}?country[]=US`
-        )
-        : Promise.resolve(null),
-      hasValidEmailShape
-        ? fetchIpqsScore(
-          "email",
-          `https://www.ipqualityscore.com/api/json/email/${encodeURIComponent(
-            apiKey
-          )}/${encodeURIComponent(cleanEmail)}`
-        )
-        : Promise.resolve(null),
-      visitorIp
-        ? fetchIpqsScore(
-          "ip",
-          `https://www.ipqualityscore.com/api/json/ip/${encodeURIComponent(
-            apiKey
-          )}/${encodeURIComponent(
-            visitorIp
-          )}?strictness=1&allow_public_access_points=true`
-        )
-        : Promise.resolve(null),
-    ])
+        cleanPhone.length >= 10
+          ? fetchIpqsScore(
+              "phone",
+              `https://www.ipqualityscore.com/api/json/phone/${encodeURIComponent(
+                apiKey
+              )}/${encodeURIComponent(cleanPhone)}?country[]=US`
+            )
+          : Promise.resolve(null),
+        hasValidEmailShape
+          ? fetchIpqsScore(
+              "email",
+              `https://www.ipqualityscore.com/api/json/email/${encodeURIComponent(
+                apiKey
+              )}/${encodeURIComponent(cleanEmail)}`
+            )
+          : Promise.resolve(null),
+        visitorIp
+          ? fetchIpqsScore(
+              "ip",
+              `https://www.ipqualityscore.com/api/json/ip/${encodeURIComponent(
+                apiKey
+              )}/${encodeURIComponent(
+                visitorIp
+              )}?strictness=1&allow_public_access_points=true`
+            )
+          : Promise.resolve(null),
+      ])
     : [null, null, null];
 
   const validScores = [phoneScore, emailScore, ipScore].filter(
     (s) => typeof s === "number" && Number.isFinite(s)
   );
-
-  // Highest of the available scores, blank string if all timed out / failed, or 95 when debug-forced
-  const computedFraudScore = validScores.length > 0 ? Math.max(...validScores) : "";
-  const fraudScore = forceHighScore ? 95 : computedFraudScore;
 
   // Qualify lead if either phone OR email scores under 90
   const phonePassed = typeof phoneScore === "number" && phoneScore < 90;
@@ -271,6 +267,15 @@ export default async (req, context) => {
   const isBlocked =
     forceHighScore ||
     (!(phonePassed || emailPassed) && (hasHighContactScore || hasHighIpOnly));
+
+  // If the lead qualifies, discard any score >= 90 so fraudScore reflects the accepted check(s)
+  const effectiveScores = isBlocked
+    ? validScores
+    : validScores.filter((s) => s < 90);
+
+  const computedFraudScore =
+    effectiveScores.length > 0 ? Math.max(...effectiveScores) : "";
+  const fraudScore = forceHighScore ? 95 : computedFraudScore;
 
   const blockReason = isBlocked
     ? buildBlockReason({ forceHighScore, phoneScore, emailScore, ipScore })
