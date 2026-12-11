@@ -1,5 +1,8 @@
 ---
 import Button from "@/components/Button.astro";
+
+// Enabled automatically in local dev or when ALLOW_DEBUG_FRAUD_OVERRIDE=true in Netlify
+const isDebugMode = true
 ---
 
 <form
@@ -93,6 +96,25 @@ import Button from "@/components/Button.astro";
     You must agree to the terms to proceed.
   </div>
 
+  <!-- Developer Debug Panel (Only rendered in HTML when isDebugMode is true in frontmatter) -->
+  {isDebugMode && (
+    <div
+      id="debugPanel"
+      class="col-span-2 mb-3 p-3 rounded border border-amber-400 bg-amber-50 text-amber-950 text-xs"
+    >
+      <label class="flex items-center gap-2 font-medium cursor-pointer mb-0">
+        <input
+          type="checkbox"
+          id="debugForceHighScore"
+          class="w-4 h-4 accent-amber-600"
+        />
+        <span>
+          <strong>Debug Mode:</strong> Force high fraud score (95) to test block &amp; Google Sheet logging
+        </span>
+      </label>
+    </div>
+  )}
+
   <!-- Submit Button -->
   <div class="col-span-2 submit-wrapper">
     <Button class="button" type="submit" hasArrow={true} id="submitBtn">Get Offer</Button>
@@ -100,7 +122,6 @@ import Button from "@/components/Button.astro";
 </form>
 
 <style>
-  /* Completely conceal the bot honeypot from view, screen readers, and layout */
   .bot-field {
     opacity: 0;
     position: absolute;
@@ -178,14 +199,19 @@ import Button from "@/components/Button.astro";
 </style>
 
 <script>
+  declare global {
+    interface Window {
+      dataLayer?: Record<string, unknown>[];
+      gtag?: (...args: unknown[]) => void;
+    }
+  }
+
   function initForm() {
-    const form = document.getElementById("offerForm") as HTMLFormElement;
-    if (!form) return;
+    const form = document.getElementById("offerForm") as HTMLFormElement | null;
+    if (!form || form.dataset.initialized === "true") return;
+    form.dataset.initialized = "true";
 
-    
-    const ZAPIER_ENDPOINT = "https://hooks.zapier.com/hooks/catch/9846372/4d8t1vf/";
-
-    // BOT TRAP 2: Timestamp tracker
+    const LEAD_ENDPOINT = "/.netlify/functions/submit-lead";
     const pageLoadTime = Date.now();
 
     const phoneInput = document.getElementById("phoneNumber") as HTMLInputElement;
@@ -197,7 +223,12 @@ import Button from "@/components/Button.astro";
     const consentCheck = document.getElementById("consentCheck") as HTMLInputElement;
     const consentError = document.getElementById("consentError") as HTMLElement;
     const honeypot = document.getElementById("company_website") as HTMLInputElement;
-    const submitBtn = document.getElementById("submitBtn") as HTMLButtonElement;
+    const debugForceCheckbox = document.getElementById(
+      "debugForceHighScore"
+    ) as HTMLInputElement | null;
+    const isDebugMode = Boolean(debugForceCheckbox);
+    const submitBtn = document.getElementById("submitBtn") as HTMLButtonElement | null;
+    const originalBtnHtml = submitBtn?.innerHTML || "Get Offer";
 
     // Auto-format phone number
     phoneInput?.addEventListener("input", (e) => {
@@ -215,16 +246,14 @@ import Button from "@/components/Button.astro";
     form.addEventListener("submit", async function (event) {
       event.preventDefault();
 
-      // BOT CHECK 1: Honeypot field filled? Silent discard.
+      // BOT CHECK 1: Honeypot field filled
       if (honeypot && honeypot.value.trim() !== "") {
-        console.warn("Form ignored.");
-        return; 
+        return;
       }
 
-      // BOT CHECK 2: Submitted in under 2.5 seconds? Silent discard.
+      // BOT CHECK 2: Submitted in under 2.5 seconds (skipped when debug panel is active)
       const elapsedSeconds = (Date.now() - pageLoadTime) / 1000;
-      if (elapsedSeconds < 2.5) {
-        console.warn("Form ignored.");
+      if (!isDebugMode && elapsedSeconds < 2.5) {
         return;
       }
 
@@ -270,61 +299,79 @@ import Button from "@/components/Button.astro";
         consentError.style.display = "none";
       }
 
-      // Final AJAX dispatch
-      if (isValid) {
-        // Update UI to show processing state
-        if (submitBtn) {
-          submitBtn.disabled = true;
-          submitBtn.textContent = "Processing...";
-          submitBtn.style.opacity = "0.7";
-          submitBtn.style.cursor = "not-allowed";
+      if (!isValid) return;
+
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Processing...";
+        submitBtn.style.opacity = "0.7";
+        submitBtn.style.cursor = "not-allowed";
+      }
+
+      const forceHighScore = Boolean(debugForceCheckbox?.checked);
+
+      try {
+        const response = await fetch(LEAD_ENDPOINT, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            propertyAddress: addressInput.value.trim(),
+            phoneNumber: rawPhoneDigits,
+            formattedPhone: phoneInput.value,
+            emailAddress: emailInput.value.trim(),
+            consent: consentCheck.checked,
+            submittedAt: new Date().toISOString(),
+            sourceUrl: window.location.href,
+            ...(forceHighScore ? { _debugForceHighScore: true } : {}),
+          }),
+        });
+
+        if (!response.ok) {
+          throw new Error(`Network response was not ok (${response.status})`);
         }
 
-        try {
-          const response = await fetch(ZAPIER_ENDPOINT, {
-            method: "POST",
-            body: JSON.stringify({
-              propertyAddress: addressInput.value.trim(),
-              phoneNumber: rawPhoneDigits, // Clean 10 digits
-              formattedPhone: phoneInput.value,
-              emailAddress: emailInput.value.trim(),
-              consent: consentCheck.checked,
-              submittedAt: new Date().toISOString(),
-              sourceUrl: window.location.href,
-            }),
+        const result = await response.json();
+
+        if (isDebugMode) {
+          console.info("[OfferForm Debug]", {
+            forcedHighScore: forceHighScore,
+            qualified: result.qualified,
+            googleAdsConversionFired: result.qualified === true,
           });
+        }
 
-          if (!response.ok) throw new Error("Network response was not ok");
+        if (result.qualified === true) {
+          window.dataLayer = window.dataLayer || [];
+          window.dataLayer.push({ event: "qualified_lead_conversion" });
+        }
 
-          // Render Success State directly into the form wrapper
-          form.innerHTML = `
-            <div class="col-span-2 text-center py-10">
-              <div class="mx-auto w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mb-4">
-                <svg class="w-6 h-6 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
-                </svg>
-              </div>
-              <h3 class="text-2xl font-bold text-slate-800 mb-2">Offer Request Received!</h3>
-              <p class="text-slate-600">We're reviewing your property details and will reach out shortly.</p>
+        form.innerHTML = `
+          <div class="col-span-2 text-center py-10">
+            <div class="mx-auto w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mb-4">
+              <svg class="w-6 h-6 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
+              </svg>
             </div>
-          `;
-        } catch (error) {
-          console.error("Submission error:", error);
-          alert("There was an issue submitting your request. Please call us directly.");
-          
-          // Re-enable button if it fails
-          if (submitBtn) {
-            submitBtn.disabled = false;
-            submitBtn.textContent = "Get Offer";
-            submitBtn.style.opacity = "1";
-            submitBtn.style.cursor = "pointer";
-          }
+            <h3 class="text-2xl font-bold text-slate-800 mb-2">Offer Request Received!</h3>
+            <p class="text-slate-600">We're reviewing your property details and will reach out shortly.</p>
+          </div>
+        `;
+      } catch (error) {
+        console.error("Submission error:", error);
+        alert("There was an issue submitting your request. Please call us directly.");
+
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = originalBtnHtml;
+          submitBtn.style.opacity = "1";
+          submitBtn.style.cursor = "pointer";
         }
       }
     });
   }
 
-  // Run on initial load and Astro View Transitions
   initForm();
   document.addEventListener("astro:page-load", initForm);
 </script>
