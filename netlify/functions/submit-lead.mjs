@@ -130,15 +130,10 @@ export default async (req, context) => {
   };
 
   console.log(
-    `[submit-lead:${requestId}] Incoming ${req.method} | origin=${req.headers.get("origin")} | host=${req.headers.get("host")} | x-forwarded-host=${req.headers.get("x-forwarded-host")} | content-type=${req.headers.get("content-type")}`
-  );
-
-  console.log(
-    `[submit-lead:${requestId}] Env check | IPQS_KEY=${Boolean(process.env.IPQS_KEY)} | ZAPIER_WEBHOOK_URL=${Boolean(process.env.ZAPIER_WEBHOOK_URL)} | BLOCKED_SHEET_WEBHOOK_URL=${Boolean(process.env.BLOCKED_SHEET_WEBHOOK_URL)} | ALLOW_DEBUG_FRAUD_OVERRIDE=${process.env.ALLOW_DEBUG_FRAUD_OVERRIDE || "unset"}`
+    `[submit-lead:${requestId}] Incoming ${req.method} | origin=${req.headers.get("origin")} | host=${req.headers.get("host")} | x-forwarded-host=${req.headers.get("x-forwarded-host")}`
   );
 
   if (req.method !== "POST") {
-    console.warn(`[submit-lead:${requestId}] Rejected: Method Not Allowed (${req.method})`);
     return new Response(JSON.stringify({ ok: false, error: "Method Not Allowed" }), {
       status: 405,
       headers: jsonHeaders,
@@ -147,7 +142,7 @@ export default async (req, context) => {
 
   if (!isSameOriginRequest(req)) {
     console.warn(
-      `[submit-lead:${requestId}] Rejected: Same-origin check failed (origin=${req.headers.get("origin")}, referer=${req.headers.get("referer")}, host=${req.headers.get("host")})`
+      `[submit-lead:${requestId}] Rejected: Same-origin check failed (origin=${req.headers.get("origin")}, host=${req.headers.get("host")})`
     );
     return new Response(JSON.stringify({ ok: false, error: "Forbidden" }), {
       status: 403,
@@ -157,9 +152,6 @@ export default async (req, context) => {
 
   const contentType = req.headers.get("content-type") || "";
   if (!contentType.toLowerCase().includes("application/json")) {
-    console.warn(
-      `[submit-lead:${requestId}] Rejected: Unsupported Media Type (${contentType})`
-    );
     return new Response(JSON.stringify({ ok: false, error: "Unsupported Media Type" }), {
       status: 415,
       headers: jsonHeaders,
@@ -169,8 +161,7 @@ export default async (req, context) => {
   let rawBody;
   try {
     rawBody = await req.text();
-  } catch (err) {
-    console.error(`[submit-lead:${requestId}] Failed reading request body:`, err);
+  } catch {
     return new Response(JSON.stringify({ ok: false, error: "Bad Request" }), {
       status: 400,
       headers: jsonHeaders,
@@ -178,9 +169,6 @@ export default async (req, context) => {
   }
 
   if (!rawBody || rawBody.length > MAX_BODY_BYTES) {
-    console.warn(
-      `[submit-lead:${requestId}] Rejected: Body missing or too large (${rawBody?.length || 0} bytes)`
-    );
     return new Response(JSON.stringify({ ok: false, error: "Payload Too Large" }), {
       status: 413,
       headers: jsonHeaders,
@@ -190,8 +178,7 @@ export default async (req, context) => {
   let rawPayload;
   try {
     rawPayload = JSON.parse(rawBody);
-  } catch (err) {
-    console.error(`[submit-lead:${requestId}] Invalid JSON body:`, err?.message || err);
+  } catch {
     return new Response(JSON.stringify({ ok: false, error: "Invalid JSON" }), {
       status: 400,
       headers: jsonHeaders,
@@ -199,24 +186,16 @@ export default async (req, context) => {
   }
 
   if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
-    console.warn(`[submit-lead:${requestId}] Rejected: Payload is not a JSON object`);
     return new Response(JSON.stringify({ ok: false, error: "Invalid Payload" }), {
       status: 400,
       headers: jsonHeaders,
     });
   }
 
-  console.log(
-    `[submit-lead:${requestId}] Parsed payload keys:`,
-    Object.keys(rawPayload).join(", ")
-  );
-
-  // Only honor debug high-score override when explicitly enabled via Netlify env var
   const debugOverrideEnabled = process.env.ALLOW_DEBUG_FRAUD_OVERRIDE === "true";
   const forceHighScore =
     debugOverrideEnabled && rawPayload._debugForceHighScore === true;
 
-  // Use Netlify's edge-verified IP rather than spoofable forwarded headers
   const candidateIp = sanitizeText(
     context.ip || req.headers.get("x-nf-client-connection-ip") || "",
     45
@@ -235,52 +214,46 @@ export default async (req, context) => {
   const cleanEmail = sanitizeText(rawPayload.emailAddress, 254).toLowerCase();
   const hasValidEmailShape = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail);
 
-  console.log(
-    `[submit-lead:${requestId}] Normalized inputs | phone_digits=${cleanPhone.length} | valid_email=${hasValidEmailShape} | has_ip=${Boolean(visitorIp)} | forceHighScore=${forceHighScore}`
-  );
-
   const apiKey = process.env.IPQS_KEY;
   if (!apiKey) {
     console.warn(`[submit-lead:${requestId}] Missing IPQS_KEY env var; failing open.`);
   }
 
-  // Run all 3 IPQS checks in parallel (no timeout)
   const [phoneScore, emailScore, ipScore] = apiKey
     ? await Promise.all([
-        cleanPhone.length >= 10
-          ? fetchIpqsScore(
-              "phone",
-              `https://www.ipqualityscore.com/api/json/phone/${encodeURIComponent(
-                apiKey
-              )}/${encodeURIComponent(cleanPhone)}?country[]=US`
-            )
-          : (console.log("[IPQS:phone] Skipped (under 10 digits)"), Promise.resolve(null)),
-        hasValidEmailShape
-          ? fetchIpqsScore(
-              "email",
-              `https://www.ipqualityscore.com/api/json/email/${encodeURIComponent(
-                apiKey
-              )}/${encodeURIComponent(cleanEmail)}`
-            )
-          : (console.log("[IPQS:email] Skipped (invalid email shape)"), Promise.resolve(null)),
-        visitorIp
-          ? fetchIpqsScore(
-              "ip",
-              `https://www.ipqualityscore.com/api/json/ip/${encodeURIComponent(
-                apiKey
-              )}/${encodeURIComponent(
-                visitorIp
-              )}?strictness=1&allow_public_access_points=true`
-            )
-          : (console.log("[IPQS:ip] Skipped (no visitor IP)"), Promise.resolve(null)),
-      ])
+      cleanPhone.length >= 10
+        ? fetchIpqsScore(
+          "phone",
+          `https://www.ipqualityscore.com/api/json/phone/${encodeURIComponent(
+            apiKey
+          )}/${encodeURIComponent(cleanPhone)}?country[]=US`
+        )
+        : Promise.resolve(null),
+      hasValidEmailShape
+        ? fetchIpqsScore(
+          "email",
+          `https://www.ipqualityscore.com/api/json/email/${encodeURIComponent(
+            apiKey
+          )}/${encodeURIComponent(cleanEmail)}`
+        )
+        : Promise.resolve(null),
+      visitorIp
+        ? fetchIpqsScore(
+          "ip",
+          `https://www.ipqualityscore.com/api/json/ip/${encodeURIComponent(
+            apiKey
+          )}/${encodeURIComponent(
+            visitorIp
+          )}?strictness=1&allow_public_access_points=true`
+        )
+        : Promise.resolve(null),
+    ])
     : [null, null, null];
 
   const validScores = [phoneScore, emailScore, ipScore].filter(
     (s) => typeof s === "number" && Number.isFinite(s)
   );
 
-  // Highest of the 3 scores, blank string if all failed, or 95 when debug-forced
   const computedFraudScore = validScores.length > 0 ? Math.max(...validScores) : "";
   const fraudScore = forceHighScore ? 95 : computedFraudScore;
   const isBlocked = typeof fraudScore === "number" && fraudScore >= 90;
@@ -292,7 +265,7 @@ export default async (req, context) => {
     `[submit-lead:${requestId}] Decision=${isBlocked ? "BLOCKED" : "QUALIFIED"} | fraudScore=${fraudScore === "" ? "BLANK" : fraudScore} | phone=${phoneScore} | email=${emailScore} | ip=${ipScore}${blockReason ? ` | reason=${blockReason}` : ""}`
   );
 
-  // Blocked path (>= 90): log all 10 columns to Google Sheet, skip Zapier, return normal response
+  // Blocked path (>= 90): log all 10 columns to Google Sheet and skip Zapier
   if (isBlocked) {
     const sheetUrl = process.env.BLOCKED_SHEET_WEBHOOK_URL;
     if (!sheetUrl) {
@@ -300,24 +273,32 @@ export default async (req, context) => {
         `[submit-lead:${requestId}] BLOCKED_SHEET_WEBHOOK_URL is not set; skipping Sheet log.`
       );
     } else {
-      console.log(`[submit-lead:${requestId}] Sending blocked lead to Google Sheet webhook...`);
+      const sheetPayload = {
+        secret: process.env.SHEET_WEBHOOK_SECRET || "",
+        timestamp: new Date().toISOString(),
+        name: sanitizeForSheet(fullName, 150),
+        phone: sanitizeForSheet(rawPayload.formattedPhone || cleanPhone, 40),
+        email: sanitizeForSheet(cleanEmail, 254),
+        ip: sanitizeForSheet(visitorIp, 45),
+        phone_score: phoneScore ?? "",
+        email_score: emailScore ?? "",
+        ip_score: ipScore ?? "",
+        max_fraud_score: fraudScore,
+        reason: sanitizeForSheet(blockReason, 200),
+      };
+
+      console.log(
+        `[submit-lead:${requestId}] Outgoing Sheet payload: ${JSON.stringify({
+          ...sheetPayload,
+          secret: sheetPayload.secret ? "[REDACTED]" : "[MISSING]",
+        })}`
+      );
+
       try {
         const sheetRes = await fetch(sheetUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            secret: process.env.SHEET_WEBHOOK_SECRET || "",
-            timestamp: new Date().toISOString(),
-            name: sanitizeForSheet(fullName, 150),
-            phone: sanitizeForSheet(rawPayload.formattedPhone || cleanPhone, 40),
-            email: sanitizeForSheet(cleanEmail, 254),
-            ip: sanitizeForSheet(visitorIp, 45),
-            phone_score: phoneScore ?? "",
-            email_score: emailScore ?? "",
-            ip_score: ipScore ?? "",
-            max_fraud_score: fraudScore,
-            reason: sanitizeForSheet(blockReason, 200),
-          }),
+          body: JSON.stringify(sheetPayload),
         });
         const sheetText = await sheetRes.text();
         console.log(
@@ -340,7 +321,7 @@ export default async (req, context) => {
     );
   }
 
-  // Qualified (< 90) or fail-open (blank): build exact Step-2 payload + fraud_score
+  // Qualified (< 90) or fail-open (blank): forward exact Step-2 payload + fraud_score to Zapier
   const zapierUrl = process.env.ZAPIER_WEBHOOK_URL;
   if (!zapierUrl) {
     console.error(`[submit-lead:${requestId}] Missing ZAPIER_WEBHOOK_URL env var!`);
@@ -377,8 +358,7 @@ export default async (req, context) => {
   };
 
   console.log(
-    `[submit-lead:${requestId}] Forwarding payload to Zapier:`,
-    JSON.stringify(zapierPayload)
+    `[submit-lead:${requestId}] Outgoing Zapier payload: ${JSON.stringify(zapierPayload)}`
   );
 
   try {
