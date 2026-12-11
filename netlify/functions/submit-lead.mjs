@@ -1,6 +1,8 @@
 import { isIP } from "node:net";
 
 const MAX_BODY_BYTES = 16_384; // 16 KB
+const IPQS_TIMEOUT_MS = 5_000; // 5-second timeout for parallel IPQS lookups
+const WEBHOOK_TIMEOUT_MS = 4_000; // 4-second timeout for Sheet / Zapier webhooks (keeps total < 10s Netlify limit)
 
 function isSameOriginRequest(req) {
   const sourceHeader = req.headers.get("origin") || req.headers.get("referer");
@@ -70,12 +72,11 @@ function buildBlockReason({ forceHighScore, phoneScore, emailScore, ipScore }) {
 
 async function fetchIpqsScore(label, url) {
   const start = Date.now();
-  console.log(`[IPQS:${label}] Request started`);
-
   try {
     const res = await fetch(url, {
       method: "GET",
       headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(IPQS_TIMEOUT_MS),
     });
 
     const elapsed = Date.now() - start;
@@ -115,8 +116,8 @@ async function fetchIpqsScore(label, url) {
     );
     return null;
   } catch (err) {
-    console.error(
-      `[IPQS:${label}] Network/fetch error (${Date.now() - start}ms): ${err?.name || "Error"} - ${err?.message || err}`
+    console.warn(
+      `[IPQS:${label}] Timeout/error (${Date.now() - start}ms): ${err?.name || "Error"} - ${err?.message || err}`
     );
     return null;
   }
@@ -128,10 +129,6 @@ export default async (req, context) => {
     "Content-Type": "application/json",
     "Cache-Control": "no-store",
   };
-
-  console.log(
-    `[submit-lead:${requestId}] Incoming ${req.method} | origin=${req.headers.get("origin")} | host=${req.headers.get("host")} | x-forwarded-host=${req.headers.get("x-forwarded-host")}`
-  );
 
   if (req.method !== "POST") {
     return new Response(JSON.stringify({ ok: false, error: "Method Not Allowed" }), {
@@ -219,6 +216,7 @@ export default async (req, context) => {
     console.warn(`[submit-lead:${requestId}] Missing IPQS_KEY env var; failing open.`);
   }
 
+  // Run all 3 IPQS checks in parallel with a 5-second timeout
   const [phoneScore, emailScore, ipScore] = apiKey
     ? await Promise.all([
       cleanPhone.length >= 10
@@ -254,6 +252,7 @@ export default async (req, context) => {
     (s) => typeof s === "number" && Number.isFinite(s)
   );
 
+  // Highest of the 3 scores, blank string if all timed out / failed, or 95 when debug-forced
   const computedFraudScore = validScores.length > 0 ? Math.max(...validScores) : "";
   const fraudScore = forceHighScore ? 95 : computedFraudScore;
   const isBlocked = typeof fraudScore === "number" && fraudScore >= 90;
@@ -262,7 +261,7 @@ export default async (req, context) => {
     : "";
 
   console.log(
-    `[submit-lead:${requestId}] Decision=${isBlocked ? "BLOCKED" : "QUALIFIED"} | fraudScore=${fraudScore === "" ? "BLANK" : fraudScore} | phone=${phoneScore} | email=${emailScore} | ip=${ipScore}${blockReason ? ` | reason=${blockReason}` : ""}`
+    `[submit-lead:${requestId}] Decision=${isBlocked ? "BLOCKED" : "QUALIFIED"} | fraudScore=${fraudScore === "" ? "BLANK_FAIL_OPEN" : fraudScore} | phone=${phoneScore} | email=${emailScore} | ip=${ipScore}${blockReason ? ` | reason=${blockReason}` : ""}`
   );
 
   // Blocked path (>= 90): log all 10 columns to Google Sheet and skip Zapier
@@ -287,17 +286,11 @@ export default async (req, context) => {
         reason: sanitizeForSheet(blockReason, 200),
       };
 
-      console.log(
-        `[submit-lead:${requestId}] Outgoing Sheet payload: ${JSON.stringify({
-          ...sheetPayload,
-          secret: sheetPayload.secret ? "[REDACTED]" : "[MISSING]",
-        })}`
-      );
-
       try {
         const sheetRes = await fetch(sheetUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
           body: JSON.stringify(sheetPayload),
         });
         const sheetText = await sheetRes.text();
@@ -365,6 +358,7 @@ export default async (req, context) => {
     const zapRes = await fetch(zapierUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
       body: JSON.stringify(zapierPayload),
     });
 
@@ -381,7 +375,7 @@ export default async (req, context) => {
     }
   } catch (err) {
     console.error(
-      `[submit-lead:${requestId}] Zapier network error:`,
+      `[submit-lead:${requestId}] Zapier network/timeout error:`,
       err?.message || err
     );
     return new Response(JSON.stringify({ ok: false, error: "Upstream Network Error" }), {
