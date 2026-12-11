@@ -1,8 +1,8 @@
 import { isIP } from "node:net";
 
 const MAX_BODY_BYTES = 16_384; // 16 KB
-const IPQS_TIMEOUT_MS = 1_000; // Strict 1-second timeout per spec
-const SHEET_TIMEOUT_MS = 4_000;
+const IPQS_TIMEOUT_MS = 2_000; // 2-second timeout
+const SHEET_TIMEOUT_MS = 5_000;
 
 function isSameOriginRequest(req) {
   const host = req.headers.get("host");
@@ -10,7 +10,6 @@ function isSameOriginRequest(req) {
 
   const sourceHeader = req.headers.get("origin") || req.headers.get("referer");
   if (!sourceHeader) {
-    // Fallback for browsers sending Fetch Metadata without Origin
     const fetchSite = req.headers.get("sec-fetch-site");
     return fetchSite === "same-origin" || fetchSite === "same-site";
   }
@@ -29,7 +28,6 @@ function sanitizeText(value, maxLen = 250) {
     .slice(0, maxLen);
 }
 
-// Prevents Google Sheets from evaluating user input starting with =, +, -, @ as formulas
 function sanitizeForSheet(value, maxLen = 250) {
   const clean = sanitizeText(value, maxLen);
   if (/^[=+\-@\t\r]/.test(clean)) {
@@ -38,7 +36,8 @@ function sanitizeForSheet(value, maxLen = 250) {
   return clean;
 }
 
-async function fetchIpqsScore(url) {
+async function fetchIpqsScore(label, url) {
+  const start = Date.now();
   try {
     const res = await fetch(url, {
       method: "GET",
@@ -46,7 +45,10 @@ async function fetchIpqsScore(url) {
       signal: AbortSignal.timeout(IPQS_TIMEOUT_MS),
     });
 
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.warn(`[IPQS:${label}] HTTP ${res.status} (${Date.now() - start}ms)`);
+      return null;
+    }
 
     const data = await res.json();
     if (
@@ -57,9 +59,13 @@ async function fetchIpqsScore(url) {
     ) {
       return data.fraud_score;
     }
+
+    console.warn(`[IPQS:${label}] Unsuccessful lookup (${Date.now() - start}ms)`);
     return null;
-  } catch {
-    // Timeout or network error -> return null so we fail open
+  } catch (err) {
+    console.warn(
+      `[IPQS:${label}] Timeout/error (${Date.now() - start}ms): ${err?.name || "Error"}`
+    );
     return null;
   }
 }
@@ -126,17 +132,28 @@ export default async (req, context) => {
     });
   }
 
-  // Strip any client-supplied fraud_score so it cannot be spoofed
-  const { fraud_score: _ignoredScore, ...formData } = rawPayload;
+  // Strip any client-supplied score or debug fields so they cannot be spoofed or leaked to Zapier
+  const {
+    fraud_score: _ignoredFraud,
+    phone_score: _ignoredPhone,
+    email_score: _ignoredEmail,
+    ip_score: _ignoredIp,
+    qualified: _ignoredQualified,
+    _debugForceHighScore,
+    ...formData
+  } = rawPayload;
 
-  // Extract and validate visitor IP from Netlify's edge context (cannot be spoofed by client headers)
+  // Only honor debug high-score override when explicitly enabled via Netlify env var
+  const debugOverrideEnabled = process.env.ALLOW_DEBUG_FRAUD_OVERRIDE === "true";
+  const forceHighScore = debugOverrideEnabled && _debugForceHighScore === true;
+
+  // Use Netlify's edge-verified IP rather than spoofable forwarded headers
   const candidateIp = sanitizeText(
     context.ip || req.headers.get("x-nf-client-connection-ip") || "",
     45
   );
   const visitorIp = isIP(candidateIp) !== 0 ? candidateIp : "";
 
-  // Extract common field name variants safely
   const rawPhone =
     formData.phone || formData.phone_number || formData.phoneNumber || "";
   const rawEmail =
@@ -155,12 +172,16 @@ export default async (req, context) => {
   const hasValidEmailShape = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail);
 
   const apiKey = process.env.IPQS_KEY;
+  if (!apiKey) {
+    console.warn("[IPQS] Missing IPQS_KEY env var; failing open.");
+  }
 
-  // Run all 3 IPQS checks in parallel with a 1-second timeout
+  // Run all 3 IPQS checks in parallel with a 2-second timeout
   const [phoneScore, emailScore, ipScore] = apiKey
     ? await Promise.all([
         cleanPhone.length >= 10
           ? fetchIpqsScore(
+              "phone",
               `https://www.ipqualityscore.com/api/json/phone/${encodeURIComponent(
                 apiKey
               )}/${encodeURIComponent(cleanPhone)}?country[]=US`
@@ -168,6 +189,7 @@ export default async (req, context) => {
           : Promise.resolve(null),
         hasValidEmailShape
           ? fetchIpqsScore(
+              "email",
               `https://www.ipqualityscore.com/api/json/email/${encodeURIComponent(
                 apiKey
               )}/${encodeURIComponent(cleanEmail)}`
@@ -175,6 +197,7 @@ export default async (req, context) => {
           : Promise.resolve(null),
         visitorIp
           ? fetchIpqsScore(
+              "ip",
               `https://www.ipqualityscore.com/api/json/ip/${encodeURIComponent(
                 apiKey
               )}/${encodeURIComponent(
@@ -189,11 +212,25 @@ export default async (req, context) => {
     (s) => typeof s === "number" && Number.isFinite(s)
   );
 
-  // Highest of the 3 scores, or blank string if all timed out / errored
-  const fraudScore = validScores.length > 0 ? Math.max(...validScores) : "";
+  // Highest of the 3 scores, blank string if all timed out / errored, or 95 when debug-forced
+  const computedFraudScore = validScores.length > 0 ? Math.max(...validScores) : "";
+  const fraudScore = forceHighScore ? 95 : computedFraudScore;
   const isBlocked = typeof fraudScore === "number" && fraudScore >= 90;
 
-  // Blocked path (>= 90): log to Google Sheet, skip Zapier, return identical response structure
+  // Non-PII diagnostic log visible in Netlify -> Logs -> Functions
+  console.log(
+    JSON.stringify({
+      event: "lead_scored",
+      decision: isBlocked ? "BLOCKED" : "QUALIFIED",
+      debug_forced: forceHighScore,
+      fraud_score: fraudScore === "" ? "BLANK_FAIL_OPEN" : fraudScore,
+      phone_score: phoneScore,
+      email_score: emailScore,
+      ip_score: ipScore,
+    })
+  );
+
+  // Blocked path (>= 90): log to Google Sheet, skip Zapier, return normal response
   if (isBlocked) {
     const sheetUrl = process.env.BLOCKED_SHEET_WEBHOOK_URL;
     if (sheetUrl) {
@@ -212,8 +249,8 @@ export default async (req, context) => {
           email_score: emailScore ?? "",
           ip_score: ipScore ?? "",
         }),
-      }).catch(() => {
-        // Swallow logging errors so blocked users still see the normal thank-you flow
+      }).catch((err) => {
+        console.error("[SheetLog] Failed to log blocked lead:", err?.message || err);
       });
     }
 
