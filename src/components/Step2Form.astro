@@ -2,7 +2,9 @@
 import Button from "@/components/Button.astro";
 
 // Enabled automatically in local dev or when ALLOW_DEBUG_FRAUD_OVERRIDE=true in Netlify
-const isDebugMode =true;
+const isDebugMode =
+  import.meta.env.DEV ||
+  process.env.ALLOW_DEBUG_FRAUD_OVERRIDE === "true";
 ---
 
 <div
