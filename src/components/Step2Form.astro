@@ -25,14 +25,16 @@ const isDebugMode =
   </div>
 
   <form id="cashOfferForm" novalidate class="space-y-4">
-    <!-- Bot Trap: Honeypot -->
+    <!-- Bot Trap: Honeypot (Hardened against password manager autofill) -->
     <div class="hidden" aria-hidden="true">
       <input
         type="text"
         name="company_website"
         id="company_website"
         tabindex="-1"
-        autocomplete="off"
+        autocomplete="new-password"
+        data-1p-ignore
+        data-lpignore="true"
       />
     </div>
 
@@ -246,7 +248,6 @@ const isDebugMode =
     form.dataset.initialized = "true";
 
     const LEAD_ENDPOINT = "/.netlify/functions/submit-lead";
-    const pageLoadTime = Date.now();
 
     // 1. Pull Step 1 Address
     const addressInput = document.getElementById(
@@ -257,7 +258,7 @@ const isDebugMode =
       addressInput.value = storedAddress;
     }
 
-    // Fallback Regex Parser for addresses typed manually without picking an OSM option
+    // Fallback Regex Parser for addresses typed manually without picking an autocomplete option
     function parseAddressString(fullAddress: string) {
       const regex = /^(.*?),\s*([^,]+),\s*([A-Za-z]{2})\s*(\d{5}(?:-\d{4})?)?$/;
       const match = fullAddress.match(regex);
@@ -323,7 +324,6 @@ const isDebugMode =
     const debugForceCheckbox = document.getElementById(
       "debugForceHighScore",
     ) as HTMLInputElement | null;
-    const isDebugMode = Boolean(debugForceCheckbox);
     const submitBtn = document.getElementById(
       "submitLeadBtn",
     ) as HTMLButtonElement | null;
@@ -343,9 +343,8 @@ const isDebugMode =
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
 
-      // Bot gates
+      // Bot gate: honeypot only (allows fast browser-autofill submissions)
       if (honeypot && honeypot.value.trim() !== "") return;
-      if (!isDebugMode && (Date.now() - pageLoadTime) / 1000 < 2) return;
 
       let isValid = true;
 
