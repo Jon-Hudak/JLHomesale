@@ -25,16 +25,15 @@ const isDebugMode =
   </div>
 
   <form id="cashOfferForm" novalidate class="space-y-4">
-    <!-- Bot Trap: Honeypot (Hardened against password manager autofill) -->
+    <!-- Bot Trap: Honeypot -->
     <div class="hidden" aria-hidden="true">
       <input
         type="text"
         name="company_website"
         id="company_website"
         tabindex="-1"
-        autocomplete="new-password"
-        data-1p-ignore
-        data-lpignore="true"
+        autocomplete="off"
+        aria-hidden="true"
       />
     </div>
 
@@ -189,7 +188,7 @@ const isDebugMode =
       </p>
     </div>
 
-    <!-- Developer Debug Panel (Only rendered in HTML when isDebugMode is true in frontmatter) -->
+    <!-- Developer Debug Panel (Rendered only when isDebugMode is true in frontmatter) -->
     {isDebugMode && (
       <div
         id="debugPanel"
@@ -258,7 +257,6 @@ const isDebugMode =
       addressInput.value = storedAddress;
     }
 
-    // Fallback Regex Parser for addresses typed manually without picking an autocomplete option
     function parseAddressString(fullAddress: string) {
       const regex = /^(.*?),\s*([^,]+),\s*([A-Za-z]{2})\s*(\d{5}(?:-\d{4})?)?$/;
       const match = fullAddress.match(regex);
@@ -273,7 +271,6 @@ const isDebugMode =
       return { street: fullAddress, city: "", state: "", zip: "" };
     }
 
-    // Helper: Normalize incoming numbers (+1, 1-800, leading 1) to clean 10 digits
     function extractCore10Digits(val: string): string {
       let digits = val.replace(/\D/g, "");
       if (digits.length === 11 && digits.startsWith("1")) {
@@ -324,12 +321,12 @@ const isDebugMode =
     const debugForceCheckbox = document.getElementById(
       "debugForceHighScore",
     ) as HTMLInputElement | null;
+    const isDebugMode = Boolean(debugForceCheckbox);
     const submitBtn = document.getElementById(
       "submitLeadBtn",
     ) as HTMLButtonElement | null;
     const originalBtnHtml = submitBtn?.innerHTML || "Get My Cash Offer";
 
-    // Handle typing and auto-fill formats (+1, (555), raw digits)
     const handlePhoneInput = (e: Event) => {
       const target = e.target as HTMLInputElement;
       const digits = extractCore10Digits(target.value);
@@ -343,8 +340,10 @@ const isDebugMode =
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
 
-      // Bot gate: honeypot only (allows fast browser-autofill submissions)
-      if (honeypot && honeypot.value.trim() !== "") return;
+      if (honeypot && honeypot.value.trim() !== "") {
+        console.warn("[CashOfferForm] Honeypot triggered; submission ignored.");
+        return;
+      }
 
       let isValid = true;
 
@@ -414,7 +413,7 @@ const isDebugMode =
         firstName: firstNameInput.value.trim(),
         lastName: lastNameInput.value.trim(),
         fullName: `${firstNameInput.value.trim()} ${lastNameInput.value.trim()}`,
-        phoneNumber: rawDigits, // Strictly 10 digits (e.g. 5551234567)
+        phoneNumber: rawDigits,
         formattedPhone: formatPhoneNumber(rawDigits),
         emailAddress: emailInput.value.trim(),
         consent: consentCheck.checked,
@@ -431,6 +430,10 @@ const isDebugMode =
         ...(forceHighScore ? { _debugForceHighScore: true } : {}),
       };
 
+      if (isDebugMode) {
+        console.info("[CashOfferForm Debug] Submitting payload:", payload);
+      }
+
       try {
         const res = await fetch(LEAD_ENDPOINT, {
           method: "POST",
@@ -440,11 +443,23 @@ const isDebugMode =
           body: JSON.stringify(payload),
         });
 
-        if (!res.ok) throw new Error(`Submission failed (${res.status})`);
+        const rawResponse = await res.text();
 
-        const result = await res.json();
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} from ${LEAD_ENDPOINT}: ${rawResponse}`);
+        }
 
-        // Gate Google Ads conversion strictly to leads scoring under 90 (or fail-open)
+        let result: { ok?: boolean; qualified?: boolean };
+        try {
+          result = JSON.parse(rawResponse);
+        } catch {
+          throw new Error(`Non-JSON response from ${LEAD_ENDPOINT}: ${rawResponse.slice(0, 200)}`);
+        }
+
+        if (isDebugMode) {
+          console.info("[CashOfferForm Debug] Server response:", result);
+        }
+
         if (result.qualified === true) {
           sessionStorage.setItem("jl_conv_ready", String(Date.now()));
           window.dataLayer = window.dataLayer || [];
@@ -455,7 +470,6 @@ const isDebugMode =
           sessionStorage.removeItem("jl_conv_ready");
         }
 
-        // Clean up Step 1 Session Storage
         sessionStorage.removeItem("lead_property_address");
         sessionStorage.removeItem("lead_property_street");
         sessionStorage.removeItem("lead_property_city");
@@ -464,7 +478,12 @@ const isDebugMode =
 
         window.location.href = "/thank-you";
       } catch (err) {
-        console.error(err);
+        const details =
+          err instanceof Error
+            ? `${err.name}: ${err.message}`
+            : String(err);
+        console.error("[CashOfferForm] Submission error ->", details, err);
+
         if (submitBtn) {
           submitBtn.disabled = false;
           submitBtn.innerHTML = originalBtnHtml;
