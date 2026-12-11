@@ -252,19 +252,35 @@ export default async (req, context) => {
     (s) => typeof s === "number" && Number.isFinite(s)
   );
 
-  // Highest of the 3 scores, blank string if all timed out / failed, or 95 when debug-forced
+  // Highest of the available scores, blank string if all timed out / failed, or 95 when debug-forced
   const computedFraudScore = validScores.length > 0 ? Math.max(...validScores) : "";
   const fraudScore = forceHighScore ? 95 : computedFraudScore;
-  const isBlocked = typeof fraudScore === "number" && fraudScore >= 90;
+
+  // Qualify lead if either phone OR email scores under 90
+  const phonePassed = typeof phoneScore === "number" && phoneScore < 90;
+  const emailPassed = typeof emailScore === "number" && emailScore < 90;
+  const hasHighContactScore =
+    (typeof phoneScore === "number" && phoneScore >= 90) ||
+    (typeof emailScore === "number" && emailScore >= 90);
+  const hasHighIpOnly =
+    phoneScore === null &&
+    emailScore === null &&
+    typeof ipScore === "number" &&
+    ipScore >= 90;
+
+  const isBlocked =
+    forceHighScore ||
+    (!(phonePassed || emailPassed) && (hasHighContactScore || hasHighIpOnly));
+
   const blockReason = isBlocked
     ? buildBlockReason({ forceHighScore, phoneScore, emailScore, ipScore })
     : "";
 
   console.log(
-    `[submit-lead:${requestId}] Decision=${isBlocked ? "BLOCKED" : "QUALIFIED"} | fraudScore=${fraudScore === "" ? "BLANK_FAIL_OPEN" : fraudScore} | phone=${phoneScore} | email=${emailScore} | ip=${ipScore}${blockReason ? ` | reason=${blockReason}` : ""}`
+    `[submit-lead:${requestId}] Decision=${isBlocked ? "BLOCKED" : "QUALIFIED"} | fraudScore=${fraudScore === "" ? "BLANK_FAIL_OPEN" : fraudScore} | phone=${phoneScore} (pass=${phonePassed}) | email=${emailScore} (pass=${emailPassed}) | ip=${ipScore}${blockReason ? ` | reason=${blockReason}` : ""}`
   );
 
-  // Blocked path (>= 90): log all 10 columns to Google Sheet and skip Zapier
+  // Blocked path: log all 10 columns to Google Sheet and skip Zapier
   if (isBlocked) {
     const sheetUrl = process.env.BLOCKED_SHEET_WEBHOOK_URL;
     if (!sheetUrl) {
@@ -314,7 +330,7 @@ export default async (req, context) => {
     );
   }
 
-  // Qualified (< 90) or fail-open (blank): forward exact Step-2 payload + fraud_score to Zapier
+  // Qualified or fail-open: forward exact Step-2 payload + fraud_score to Zapier
   const zapierUrl = process.env.ZAPIER_WEBHOOK_URL;
   if (!zapierUrl) {
     console.error(`[submit-lead:${requestId}] Missing ZAPIER_WEBHOOK_URL env var!`);
