@@ -178,12 +178,19 @@ import Button from "@/components/Button.astro";
 </style>
 
 <script>
-  function initForm() {
-    const form = document.getElementById("offerForm") as HTMLFormElement;
-    if (!form) return;
+  declare global {
+    interface Window {
+      dataLayer?: Record<string, unknown>[];
+      gtag?: (...args: unknown[]) => void;
+    }
+  }
 
-    
-    const ZAPIER_ENDPOINT = "https://hooks.zapier.com/hooks/catch/9846372/4d8t1vf/";
+  function initForm() {
+    const form = document.getElementById("offerForm") as HTMLFormElement | null;
+    if (!form || form.dataset.initialized === "true") return;
+    form.dataset.initialized = "true";
+
+    const LEAD_ENDPOINT = "/.netlify/functions/submit-lead";
 
     // BOT TRAP 2: Timestamp tracker
     const pageLoadTime = Date.now();
@@ -197,7 +204,8 @@ import Button from "@/components/Button.astro";
     const consentCheck = document.getElementById("consentCheck") as HTMLInputElement;
     const consentError = document.getElementById("consentError") as HTMLElement;
     const honeypot = document.getElementById("company_website") as HTMLInputElement;
-    const submitBtn = document.getElementById("submitBtn") as HTMLButtonElement;
+    const submitBtn = document.getElementById("submitBtn") as HTMLButtonElement | null;
+    const originalBtnHtml = submitBtn?.innerHTML || "Get Offer";
 
     // Auto-format phone number
     phoneInput?.addEventListener("input", (e) => {
@@ -215,16 +223,14 @@ import Button from "@/components/Button.astro";
     form.addEventListener("submit", async function (event) {
       event.preventDefault();
 
-      // BOT CHECK 1: Honeypot field filled? Silent discard.
+      // BOT CHECK 1: Honeypot field filled? Silent discard before hitting server/IPQS.
       if (honeypot && honeypot.value.trim() !== "") {
-        console.warn("Form ignored.");
-        return; 
+        return;
       }
 
-      // BOT CHECK 2: Submitted in under 2.5 seconds? Silent discard.
+      // BOT CHECK 2: Submitted in under 2.5 seconds? Silent discard before hitting server/IPQS.
       const elapsedSeconds = (Date.now() - pageLoadTime) / 1000;
       if (elapsedSeconds < 2.5) {
-        console.warn("Form ignored.");
         return;
       }
 
@@ -270,61 +276,75 @@ import Button from "@/components/Button.astro";
         consentError.style.display = "none";
       }
 
-      // Final AJAX dispatch
-      if (isValid) {
-        // Update UI to show processing state
-        if (submitBtn) {
-          submitBtn.disabled = true;
-          submitBtn.textContent = "Processing...";
-          submitBtn.style.opacity = "0.7";
-          submitBtn.style.cursor = "not-allowed";
+      if (!isValid) return;
+
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Processing...";
+        submitBtn.style.opacity = "0.7";
+        submitBtn.style.cursor = "not-allowed";
+      }
+
+      try {
+        const response = await fetch(LEAD_ENDPOINT, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            propertyAddress: addressInput.value.trim(),
+            phoneNumber: rawPhoneDigits,
+            formattedPhone: phoneInput.value,
+            emailAddress: emailInput.value.trim(),
+            consent: consentCheck.checked,
+            submittedAt: new Date().toISOString(),
+            sourceUrl: window.location.href,
+          }),
+        });
+
+        if (!response.ok) {
+          throw new Error(`Network response was not ok (${response.status})`);
         }
 
-        try {
-          const response = await fetch(ZAPIER_ENDPOINT, {
-            method: "POST",
-            body: JSON.stringify({
-              propertyAddress: addressInput.value.trim(),
-              phoneNumber: rawPhoneDigits, // Clean 10 digits
-              formattedPhone: phoneInput.value,
-              emailAddress: emailInput.value.trim(),
-              consent: consentCheck.checked,
-              submittedAt: new Date().toISOString(),
-              sourceUrl: window.location.href,
-            }),
-          });
+        const result = await response.json();
 
-          if (!response.ok) throw new Error("Network response was not ok");
+        // Fire Google Ads conversion ONLY when IPQS score is under 90 (or failed open)
+        if (result.qualified === true) {
+          window.dataLayer = window.dataLayer || [];
+          window.dataLayer.push({ event: "qualified_lead_conversion" });
 
-          // Render Success State directly into the form wrapper
-          form.innerHTML = `
-            <div class="col-span-2 text-center py-10">
-              <div class="mx-auto w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mb-4">
-                <svg class="w-6 h-6 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
-                </svg>
-              </div>
-              <h3 class="text-2xl font-bold text-slate-800 mb-2">Offer Request Received!</h3>
-              <p class="text-slate-600">We're reviewing your property details and will reach out shortly.</p>
+          // If firing gtag() directly without Google Tag Manager, uncomment below and set your ID/Label:
+          // if (typeof window.gtag === "function") {
+          //   window.gtag("event", "conversion", { send_to: "AW-XXXXXXXXX/YYYYYYYYYYY" });
+          // }
+        }
+
+        // Render the exact same Thank-You state for both qualified and blocked users
+        form.innerHTML = `
+          <div class="col-span-2 text-center py-10">
+            <div class="mx-auto w-12 h-12 bg-green-100 rounded-full flex items-center justify-center mb-4">
+              <svg class="w-6 h-6 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
+              </svg>
             </div>
-          `;
-        } catch (error) {
-          console.error("Submission error:", error);
-          alert("There was an issue submitting your request. Please call us directly.");
-          
-          // Re-enable button if it fails
-          if (submitBtn) {
-            submitBtn.disabled = false;
-            submitBtn.textContent = "Get Offer";
-            submitBtn.style.opacity = "1";
-            submitBtn.style.cursor = "pointer";
-          }
+            <h3 class="text-2xl font-bold text-slate-800 mb-2">Offer Request Received!</h3>
+            <p class="text-slate-600">We're reviewing your property details and will reach out shortly.</p>
+          </div>
+        `;
+      } catch (error) {
+        console.error("Submission error:", error);
+        alert("There was an issue submitting your request. Please call us directly.");
+
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = originalBtnHtml;
+          submitBtn.style.opacity = "1";
+          submitBtn.style.cursor = "pointer";
         }
       }
     });
   }
 
-  // Run on initial load and Astro View Transitions
   initForm();
   document.addEventListener("astro:page-load", initForm);
 </script>

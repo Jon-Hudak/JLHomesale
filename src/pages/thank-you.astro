@@ -50,3 +50,23 @@ import Button from "@/components/Button.astro";
     </div>
   </main>
 </BaseLayout>
+
+<script is:inline>
+  (function () {
+    try {
+      var rawTs = sessionStorage.getItem("jl_conv_ready");
+      sessionStorage.removeItem("jl_conv_ready"); // Clear immediately to prevent duplicate fires on reload
+
+      if (!rawTs) return;
+
+      var ageMs = Date.now() - Number(rawTs);
+      if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > 5 * 60 * 1000) return;
+
+      // Option A: If firing via Google Tag Manager (recommended)
+      window.dataLayer = window.dataLayer || [];
+      window.dataLayer.push({ event: "qualified_lead_conversion" });
+
+     
+    } catch (_) {}
+  })();
+</script>
