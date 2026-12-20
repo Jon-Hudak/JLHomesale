@@ -125,6 +125,7 @@ const preloadedHero = await getImage({
 </script> -->
 
 
+
 <!-- Google Tag Manager-->
 <script is:inline>
   document.addEventListener("DOMContentLoaded", () => {
@@ -142,5 +143,15 @@ const preloadedHero = await getImage({
 </script>
 <!-- End Google Tag Manager -->
 
+<!-- OpenAI Ads Pixel -->
+<script is:inline>
+  !function(w,d,s,u){if(w.oaiq)return;var q=function(){q.q.push(arguments)};q.q=[];w.oaiq=q;var j=d.createElement(s);j.async=1;j.src=u;var f=d.getElementsByTagName(s)[0];f.parentNode.insertBefore(j,f);}(window,document,"script","https://bzrcdn.openai.com/sdk/oaiq.min.js");
+  oaiq("init",{pixelId:"CBEV1ok6BJmFY5iKFXe3jG",debug:false});
+</script>
+<!-- End OpenAI Ads Pixel -->
+
 <slot />
 </head>
+
+
+
