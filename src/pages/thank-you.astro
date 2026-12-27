@@ -80,13 +80,18 @@ import Button from "@/components/Button.astro";
       var ageMs = Date.now() - Number(rawTs);
       if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > 5 * 60 * 1000) return;
 
-      
+      // Google Tag Manager Custom Event
       window.dataLayer = window.dataLayer || [];
       window.dataLayer.push({ event: "qualified_lead_conversion" });
 
       // OpenAI Ads Lead Created Conversion
       if (typeof window.oaiq === "function") {
         window.oaiq("measure", "lead_created", { type: "customer_action" });
+      }
+
+      // Meta Pixel Lead Conversion (safe even if deferred fbevents.js hasn't finished loading yet)
+      if (typeof window.fbq === "function") {
+        window.fbq("track", "Lead");
       }
     } catch (_) {}
   })();
